@@ -1,5 +1,5 @@
 //! Minimal 4-lane f32 SIMD abstraction with NEON (aarch64), SSE/FMA
-//! (x86_64) and scalar backends. This is the only module allowed to use
+//! (x86_64), SIMD128 (wasm32, fused with `relaxed-simd`) and scalar backends. This is the only module allowed to use
 //! `unsafe`, and only for intrinsics on data whose length is checked here.
 //!
 //! All backends perform the same per-lane operations in the same order, so
@@ -167,9 +167,92 @@ mod backend {
     }
 }
 
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    not(feature = "scalar")
+))]
+mod backend {
+    use super::LEAKY_SLOPE;
+    use core::arch::wasm32::*;
+
+    #[derive(Clone, Copy)]
+    #[repr(transparent)]
+    pub struct V4(v128);
+
+    /// `a*b+c`: the machine's fused instruction with `relaxed-simd`, the
+    /// product and the sum rounded in turn without it.
+    #[inline(always)]
+    fn fmadd(a: v128, b: v128, c: v128) -> v128 {
+        #[cfg(target_feature = "relaxed-simd")]
+        {
+            f32x4_relaxed_madd(a, b, c)
+        }
+        #[cfg(not(target_feature = "relaxed-simd"))]
+        {
+            f32x4_add(f32x4_mul(a, b), c)
+        }
+    }
+
+    impl V4 {
+        #[inline(always)]
+        pub fn zero() -> Self {
+            V4(f32x4_splat(0.0))
+        }
+        #[inline(always)]
+        pub fn load(p: &[f32]) -> Self {
+            assert!(p.len() >= 4);
+            unsafe { V4(v128_load(p.as_ptr().cast())) }
+        }
+        #[inline(always)]
+        pub fn store(self, p: &mut [f32]) {
+            assert!(p.len() >= 4);
+            unsafe { v128_store(p.as_mut_ptr().cast(), self.0) }
+        }
+        #[inline(always)]
+        pub fn fma_splat(self, col: V4, x: f32) -> Self {
+            V4(fmadd(col.0, f32x4_splat(x), self.0))
+        }
+        #[inline(always)]
+        pub fn fma_lane(self, col: V4, h: V4, lane: usize) -> Self {
+            let b = match lane {
+                0 => i32x4_shuffle::<0, 0, 0, 0>(h.0, h.0),
+                1 => i32x4_shuffle::<1, 1, 1, 1>(h.0, h.0),
+                2 => i32x4_shuffle::<2, 2, 2, 2>(h.0, h.0),
+                _ => i32x4_shuffle::<3, 3, 3, 3>(h.0, h.0),
+            };
+            V4(fmadd(col.0, b, self.0))
+        }
+        #[inline(always)]
+        pub fn fma(self, a: V4, b: V4) -> Self {
+            V4(fmadd(a.0, b.0, self.0))
+        }
+        #[inline(always)]
+        pub fn add(self, o: V4) -> Self {
+            V4(f32x4_add(self.0, o.0))
+        }
+        #[inline(always)]
+        pub fn leaky_relu(self) -> Self {
+            let scaled = f32x4_mul(self.0, f32x4_splat(LEAKY_SLOPE));
+            let neg = f32x4_lt(self.0, f32x4_splat(0.0));
+            V4(v128_bitselect(scaled, self.0, neg))
+        }
+        #[inline(always)]
+        pub fn hsum(self) -> f32 {
+            let mut tmp = [0.0f32; 4];
+            self.store(&mut tmp);
+            ((tmp[0] + tmp[1]) + tmp[2]) + tmp[3]
+        }
+    }
+}
+
 #[cfg(any(
     feature = "scalar",
-    not(any(target_arch = "aarch64", target_arch = "x86_64"))
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))
 ))]
 mod backend {
     use super::LEAKY_SLOPE;

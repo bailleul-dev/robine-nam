@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* A WebAssembly backend on `simd128`, fused with `relaxed-simd`: wasm32 ran
+  the scalar one.
 * The measurement tools (`nam-reference-sys`, `nam-lab`, the listening-set
   script) moved to robine-wavelab, where they share their measures with the
   tools of robine-spice. This repository keeps the library, its tests and
